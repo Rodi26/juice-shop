@@ -1,0 +1,11 @@
+# Local Terraform state and provider downloads
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+
+# Local configuration may contain private infrastructure details
+*.tfvars
+!terraform.tfvars.example
