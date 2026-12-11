@@ -166,6 +166,9 @@ jobs:
 
       - name: Probe npm credential propagation after install failure
         if: failure()
+        env:
+          IAP_USE_WIF: ${{ vars.IAP_USE_WIF }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
         run: |
           set -u
           probe="$(mktemp -d)"
@@ -178,6 +181,8 @@ jobs:
           const { spawnSync } = require('child_process')
           const keys = Object.keys(process.env).filter(k => /^npm_config_(registry|userconfig|\/\/)/i.test(k))
           console.log('lifecycle env keys:', keys.map(k => k.replace(/:_auth.*/, ':_auth*')).join(' , '))
+          console.log('userconfig path:', process.env.npm_config_userconfig, '| token env length:', (process.env.JF_ACCESS_TOKEN || '').length)
+          console.log('userconfig key names:', spawnSync('sh', ['-c', 'sed -E "s/=.*$/=<redacted>/" "$npm_config_userconfig" 2>&1 | cut -c1-150'], { encoding: 'utf8' }).stdout.trim().replace(/\n/g, ' ; '))
           console.log('project .npmrc keys:', spawnSync('sh', ['-c', "sed -E 's/=.*$/=<redacted>/' .npmrc 2>&1 | cut -c1-150"], { encoding: 'utf8' }).stdout.trim())
           for (const args of [['view', 'tslib@2.8.1', 'version'], ['config', 'get', 'registry']]) {
             const r = spawnSync(process.execPath, [process.env.npm_execpath, ...args], { cwd: __dirname + '/sub', encoding: 'utf8' })
@@ -185,7 +190,11 @@ jobs:
           }
           JS
           jf npm-config --server-id-resolve=setup-jfrog-cli-server --repo-resolve="${NPM_REPO_RESOLVE}"
-          jf npm ci 2>&1 | grep -E "lifecycle env keys|project .npmrc|nested npm" || true
+          probe_env=()
+          if [ "${IAP_USE_WIF}" != "true" ]; then
+            probe_env=("npm_config_//${JF_PUBLIC_HOST}/artifactory/api/npm/${NPM_REPO_RESOLVE}/:_authToken=${JF_ACCESS_TOKEN}")
+          fi
+          env "${probe_env[@]}" jf npm ci 2>&1 | grep -E "lifecycle env keys|userconfig|project .npmrc|nested npm" || true
 
       - name: Audit npm dependencies with Xray
         run: jf audit --npm --licenses --format=table --fail=false
