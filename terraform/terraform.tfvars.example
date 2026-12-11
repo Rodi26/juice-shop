@@ -1,0 +1,27 @@
+# Copy this file to terraform.tfvars and complete the Artifactory-specific values.
+# Never put tokens or credentials in this file. set-secrets.sh prompts for those
+# values without storing them in Terraform state.
+
+github_owner     = "Rodi26"
+repository_name  = "juice-shop"
+environment_name = "artifactory"
+
+# Set true only when the Artifactory environment in WebGoat uses IAP + WIF.
+iap_use_wif = false
+
+# Artifactory host, without https:// or a path.
+jf_host     = ""
+jf_host_cli = ""
+
+# Required only when iap_use_wif = true.
+gcp_project_id      = ""
+iap_oauth_client_id = ""
+
+# Copy the corresponding values from the WebGoat Actions environment.
+jfrog_project      = ""
+docker_dev_repo    = ""
+jf_docker_username = ""
+jfrog_url           = ""
+
+# npm virtual repository key in Artifactory.
+npm_dev_repo_resolve = ""

@@ -1,134 +1,33 @@
-provider "aws" {
-  region = var.aws_region
-}
-
-resource "null_resource" "docker_build" {
-  triggers = {
-    dockerfile_hash = filemd5("${path.module}/../infrastructure/Dockerfile")
-    compose_hash    = filemd5("${path.module}/../infrastructure/docker-compose.yml")
+locals {
+  environment_variables = {
+    JF_HOST                 = trimspace(var.jf_host)
+    JF_HOST_CLI             = trimspace(var.jf_host_cli)
+    IAP_USE_WIF             = tostring(var.iap_use_wif)
+    GCP_PROJECT_ID          = trimspace(var.gcp_project_id)
+    IAP_OAUTH_CLIENT_ID     = trimspace(var.iap_oauth_client_id)
+    JFROG_PROJECT           = trimspace(var.jfrog_project)
+    DOCKER_DEV_REPO         = trimspace(var.docker_dev_repo)
+    JF_DOCKER_USERNAME      = trimspace(var.jf_docker_username)
+    JFROG_URL               = trimspace(var.jfrog_url)
+    NPM_DEV_REPO_RESOLVE    = trimspace(var.npm_dev_repo_resolve)
   }
 
-  provisioner "local-exec" {
-    command = "docker build -t ${var.ecr_repository_url}:${var.container_tag} -f ${path.module}/../infrastructure/Dockerfile ${path.module}/.."
-  }
-
-  provisioner "local-exec" {
-    command = "docker push ${var.ecr_repository_url}:${var.container_tag}"
-  }
-}
-
-resource "aws_ecs_cluster" "juice_shop" {
-  name = "${var.project_name}-cluster"
-
-  setting {
-    name  = "containerInsights"
-    value = "enabled"
-  }
-
-  tags = {
-    Project     = var.project_name
-    Environment = var.environment
-    ManagedBy   = "terraform"
+  configured_environment_variables = {
+    for name, value in local.environment_variables : name => value
+    if name == "IAP_USE_WIF" || value != ""
   }
 }
 
-resource "aws_ecs_task_definition" "juice_shop" {
-  family                   = "${var.project_name}-task"
-  network_mode             = "awsvpc"
-  requires_compatibilities = ["FARGATE"]
-  cpu                      = var.task_cpu
-  memory                   = var.task_memory
-  execution_role_arn       = aws_iam_role.ecs_execution.arn
-
-  container_definitions = jsonencode([
-    {
-      name      = var.project_name
-      image     = "${var.ecr_repository_url}:${var.container_tag}"
-      essential = true
-      portMappings = [
-        {
-          containerPort = 3000
-          hostPort      = 3000
-          protocol      = "tcp"
-        }
-      ]
-      environment = [
-        {
-          name  = "NODE_ENV"
-          value = var.node_env
-        }
-      ]
-      mountPoints = [
-        {
-          sourceVolume  = "sqlite-data"
-          containerPath = "/juice-shop/data/sqlite"
-          readOnly      = false
-        }
-      ]
-      logConfiguration = {
-        logDriver = "awslogs"
-        options = {
-          "awslogs-group"         = aws_cloudwatch_log_group.juice_shop.name
-          "awslogs-region"        = var.aws_region
-          "awslogs-stream-prefix" = "ecs"
-        }
-      }
-    }
-  ])
-
-  volume {
-    name = "sqlite-data"
-
-    efs_volume_configuration {
-      file_system_id     = aws_efs_file_system.juice_shop_data.id
-      transit_encryption = "ENABLED"
-
-      authorization_config {
-        access_point_id = aws_efs_access_point.juice_shop_data.id
-        iam             = "DISABLED"
-      }
-    }
-  }
-
-  tags = {
-    Project     = var.project_name
-    Environment = var.environment
-  }
+resource "github_repository_environment" "artifactory" {
+  repository  = var.repository_name
+  environment = var.environment_name
 }
 
-resource "aws_ecs_service" "juice_shop" {
-  name            = "${var.project_name}-service"
-  cluster         = aws_ecs_cluster.juice_shop.id
-  task_definition = aws_ecs_task_definition.juice_shop.arn
-  desired_count   = var.desired_count
-  launch_type     = "FARGATE"
+resource "github_actions_environment_variable" "artifactory" {
+  for_each = local.configured_environment_variables
 
-  network_configuration {
-    subnets          = aws_subnet.public[*].id
-    security_groups  = [aws_security_group.ecs.id]
-    assign_public_ip = true
-  }
-
-  load_balancer {
-    target_group_arn = aws_lb_target_group.juice_shop.arn
-    container_name   = var.project_name
-    container_port   = 3000
-  }
-
-  depends_on = [aws_lb_listener.http]
-
-  tags = {
-    Project     = var.project_name
-    Environment = var.environment
-  }
-}
-
-resource "aws_cloudwatch_log_group" "juice_shop" {
-  name              = "/ecs/${var.project_name}"
-  retention_in_days = 30
-
-  tags = {
-    Project     = var.project_name
-    Environment = var.environment
-  }
+  repository    = var.repository_name
+  environment   = github_repository_environment.artifactory.environment
+  variable_name = each.key
+  value         = each.value
 }

@@ -1,71 +1,103 @@
-variable "aws_region" {
-  description = "AWS region for deployment"
+variable "github_owner" {
+  description = "GitHub account or organization that owns the repository."
   type        = string
-  default     = "eu-west-1"
+  default     = "Rodi26"
 }
 
-variable "project_name" {
-  description = "Name of the project"
+variable "repository_name" {
+  description = "Repository name (not owner/name)."
   type        = string
   default     = "juice-shop"
 }
 
-variable "environment" {
-  description = "Deployment environment"
+variable "environment_name" {
+  description = "GitHub Actions environment to create."
   type        = string
-  default     = "production"
+  default     = "artifactory"
 }
 
-variable "vpc_cidr" {
-  description = "CIDR block for the VPC"
-  type        = string
-  default     = "10.0.0.0/16"
-}
-
-variable "public_subnet_cidrs" {
-  description = "CIDR blocks for public subnets"
-  type        = list(string)
-  default     = ["10.0.1.0/24", "10.0.2.0/24"]
-}
-
-variable "task_cpu" {
-  description = "CPU units for the ECS task"
-  type        = number
-  default     = 512
-}
-
-variable "task_memory" {
-  description = "Memory (MiB) for the ECS task"
-  type        = number
-  default     = 1024
-}
-
-variable "desired_count" {
-  description = "Number of ECS task instances"
-  type        = number
-  default     = 2
-}
-
-variable "node_env" {
-  description = "Node.js environment"
-  type        = string
-  default     = "production"
-}
-
-variable "ecr_repository_url" {
-  description = "ECR repository URL for the Docker image"
-  type        = string
-  default     = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/juice-shop"
-}
-
-variable "container_tag" {
-  description = "Docker image tag"
-  type        = string
-  default     = "latest"
-}
-
-variable "efs_encrypted" {
-  description = "Enable encryption at rest for EFS"
+variable "iap_use_wif" {
+  description = "Use Google Workload Identity Federation and IAP for Artifactory."
   type        = bool
-  default     = true
+  default     = false
+}
+
+variable "jf_host" {
+  description = "Public Artifactory/IAP hostname, without scheme or path."
+  type        = string
+
+  validation {
+    condition     = trimspace(var.jf_host) != ""
+    error_message = "jf_host is required."
+  }
+}
+
+variable "jf_host_cli" {
+  description = "Optional split-DNS hostname used by JFrog CLI and Docker."
+  type        = string
+  default     = ""
+}
+
+variable "gcp_project_id" {
+  description = "GCP project ID used for IAP WIF; required when iap_use_wif is true."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = !var.iap_use_wif || trimspace(var.gcp_project_id) != ""
+    error_message = "gcp_project_id is required when iap_use_wif is true."
+  }
+}
+
+variable "iap_oauth_client_id" {
+  description = "IAP OAuth client ID/audience; required when iap_use_wif is true."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = !var.iap_use_wif || trimspace(var.iap_oauth_client_id) != ""
+    error_message = "iap_oauth_client_id is required when iap_use_wif is true."
+  }
+}
+
+variable "jfrog_project" {
+  description = "JFrog Project key used by the GitHub Actions workflow."
+  type        = string
+
+  validation {
+    condition     = trimspace(var.jfrog_project) != ""
+    error_message = "jfrog_project is required."
+  }
+}
+
+variable "docker_dev_repo" {
+  description = "Artifactory Docker repository key used for image publication."
+  type        = string
+
+  validation {
+    condition     = trimspace(var.docker_dev_repo) != ""
+    error_message = "docker_dev_repo is required."
+  }
+}
+
+variable "jf_docker_username" {
+  description = "Optional Artifactory username for Docker authentication. If empty, the workflow queries the current user API."
+  type        = string
+  default     = ""
+}
+
+variable "jfrog_url" {
+  description = "Optional fallback Artifactory base URL."
+  type        = string
+  default     = ""
+}
+
+variable "npm_dev_repo_resolve" {
+  description = "Artifactory npm virtual repository key used to resolve packages."
+  type        = string
+
+  validation {
+    condition     = trimspace(var.npm_dev_repo_resolve) != ""
+    error_message = "npm_dev_repo_resolve is required."
+  }
 }

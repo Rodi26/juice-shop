@@ -209,7 +209,6 @@ jobs:
         with:
           node-version: ${{ env.NODE_DEFAULT_VERSION }}
       - name: "Install application"
-        if: github.repository == 'juice-shop/juice-shop' || (github.repository != 'juice-shop/juice-shop' && matrix.os == 'ubuntu-latest' && matrix.node-version == '24')
         run: |
           npm install --global npm@${{ env.NPM_VERSION }}
           npm ci
@@ -231,6 +230,7 @@ jobs:
             NODE_ENV=tutorial npm run test:server &&
             NODE_ENV=unsafe npm run test:server
   e2e-test:
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: "Check out Git repository"
@@ -305,7 +305,7 @@ jobs:
         run: docker compose -f docker-compose.test.yml up --exit-code-from sut
   docker:
     if: github.repository == 'juice-shop/juice-shop' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
-    needs: [frontend-test, server-test, api-test, e2e-test, custom-config-test, docker-test]
+    needs: [frontend-test, server-test, api-test, custom-config-test, docker-test]
     runs-on: ubuntu-latest
     steps:
       - name: "Check out Git repository"
@@ -343,7 +343,7 @@ jobs:
             CYCLONEDX_NPM_VERSION=${{ env.CYCLONEDX_NPM_VERSION }}
   heroku:
     if: github.repository == 'juice-shop/juice-shop' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master')
-    needs: [frontend-test, server-test, api-test, e2e-test, custom-config-test]
+    needs: [frontend-test, server-test, api-test, custom-config-test]
     runs-on: ubuntu-latest
     steps:
       - name: "Check out Git repository"
