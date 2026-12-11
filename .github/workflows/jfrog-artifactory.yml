@@ -1,0 +1,211 @@
+name: Juice Shop — npm, Xray and Docker to Artifactory
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+env:
+  BUILD_NAME: JuiceShop_build_with_npm
+  BUILD_NUMBER: ${{ github.run_number }}
+  JFROG_CLI_BUILD_NAME: JuiceShop_build_with_npm
+  JFROG_CLI_BUILD_NUMBER: ${{ github.run_number }}
+  NODE_OPTIONS: --max_old_space_size=4096
+
+jobs:
+  build-and-publish:
+    name: Build, scan and publish to Artifactory
+    runs-on: ubuntu-latest
+    environment: artifactory
+    env:
+      JF_PUBLIC_HOST: ${{ vars.JF_HOST }}
+      JF_PUBLIC_URL: ${{ vars.JF_HOST != '' && format('https://{0}/', vars.JF_HOST) || '' }}
+      JF_IAP_PROXY_MODE: "false"
+      JF_IAP_PROXY_PORT: "18081"
+      JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
+      NPM_REPO_RESOLVE: ${{ vars.NPM_DEV_REPO_RESOLVE }}
+      DOCKER_DEV_REPO: ${{ vars.DOCKER_DEV_REPO }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Configure direct Artifactory URL
+        if: ${{ vars.IAP_USE_WIF != 'true' }}
+        env:
+          JF_URL_SECRET: ${{ secrets.JF_URL }}
+          JF_HOST_VAR: ${{ vars.JF_HOST }}
+          JF_HOST_CLI_VAR: ${{ vars.JF_HOST_CLI }}
+        run: |
+          set -euo pipefail
+          test -n "${JF_URL_SECRET}" || { echo "::error::Set environment secret JF_URL."; exit 1; }
+          echo "JF_URL=${JF_URL_SECRET}" >> "${GITHUB_ENV}"
+          if [ -n "${JF_HOST_CLI_VAR}" ]; then
+            echo "JF_REGISTRY_HOST=${JF_HOST_CLI_VAR}" >> "${GITHUB_ENV}"
+          else
+            echo "JF_REGISTRY_HOST=${JF_HOST_VAR}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Configure JFrog access through IAP
+        if: ${{ vars.IAP_USE_WIF == 'true' }}
+        uses: ./.github/actions/jfrog-iap-setup
+        with:
+          iap_enabled: ${{ vars.IAP_USE_WIF }}
+          gcp_project_id: ${{ vars.GCP_PROJECT_ID }}
+          iap_oauth_client_id: ${{ vars.IAP_OAUTH_CLIENT_ID }}
+          jf_host: ${{ vars.JF_HOST }}
+          jf_host_cli: ${{ vars.JF_HOST_CLI }}
+          proxy_port: "18081"
+          with_docker: "true"
+          workload_identity_provider: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}
+          gcp_wif_service_account: ${{ secrets.GCP_WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up JFrog CLI
+        uses: jfrog/setup-jfrog-cli@v4
+        with:
+          version: 2.92.0
+          disable-auto-build-publish: true
+        env:
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+
+      - name: Verify Artifactory connection
+        env:
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+          JF_HAVE_CLI_HOST: ${{ vars.JF_HOST_CLI != '' }}
+        run: |
+          set -euo pipefail
+          test -n "${JF_URL:-}" || { echo "::error::JF_URL was not configured."; exit 1; }
+          echo "JF_REGISTRY_HOST=${JF_REGISTRY_HOST:-}"
+          echo "JF_IAP_PROXY_MODE=${JF_IAP_PROXY_MODE:-false}"
+          if [ -n "${IAP_GOOGLE_JWT:-}" ]; then
+            code_ping=$(curl -sS -o /dev/null -w "%{http_code}" \
+              -H "Proxy-Authorization: Bearer ${IAP_GOOGLE_JWT}" \
+              -H "Authorization: Bearer ${JF_ACCESS_TOKEN}" \
+              "${JF_PUBLIC_URL}artifactory/api/system/ping" || echo "000")
+            echo "IAP ping HTTP ${code_ping}"
+            if [ "${JF_IAP_PROXY_MODE:-false}" = "true" ] || [ "${JF_HAVE_CLI_HOST}" = "true" ]; then
+              jf rt ping
+              jf rt curl -sS "/artifactory/api/repositories" -o repos.json
+            else
+              echo "::error::IAP is active but neither the local proxy nor JF_HOST_CLI is configured."
+              exit 1
+            fi
+          else
+            jf rt ping
+            jf rt curl -sS "/artifactory/api/repositories" -o repos.json
+          fi
+
+      - name: Read Juice Shop image version
+        run: |
+          python3 - <<'PY' >> "${GITHUB_ENV}"
+          import json
+          with open("package.json", encoding="utf-8") as f:
+              project = json.load(f)
+          print("IMAGE_NAME=juice-shop")
+          print(f"IMAGE_VERSION={project['version']}")
+          PY
+
+      - name: Configure npm to resolve through Artifactory
+        env:
+          NPM_REPO_RESOLVE: ${{ vars.NPM_DEV_REPO_RESOLVE }}
+        run: |
+          set -euo pipefail
+          test -n "${NPM_REPO_RESOLVE}" || { echo "::error::Set environment variable NPM_DEV_REPO_RESOLVE to an npm virtual repository key."; exit 1; }
+          jf npm-config \
+            --server-id-resolve=setup-jfrog-cli-server \
+            --repo-resolve="${NPM_REPO_RESOLVE}"
+
+      - name: Install npm dependencies through Artifactory
+        env:
+          JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if jf npm ci \
+              --build-name="${BUILD_NAME}" \
+              --build-number="${BUILD_NUMBER}" \
+              --project="${JFROG_PROJECT}"; then
+              exit 0
+            fi
+            echo "jf npm ci failed (attempt ${attempt}/3), retrying in 30 seconds..."
+            sleep 30
+          done
+          exit 1
+
+      - name: Audit npm dependencies with Xray
+        run: jf audit --npm --licenses --format=table --fail=false
+
+      - name: Build Juice Shop and generate SBOM
+        run: |
+          set -euo pipefail
+          npm run build
+          npm run sbom
+
+      - name: Keep only production dependencies
+        run: npm prune --omit=dev
+
+      - name: Stage runtime image context
+        run: bash scripts/stage-artifactory-image.sh "${RUNNER_TEMP}/juice-shop-image-context"
+
+      - name: Configure Docker authentication
+        env:
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          U="${{ vars.JF_DOCKER_USERNAME }}"
+          if [ -z "${U}" ]; then
+            U=$(jf rt curl -sS "/artifactory/api/security/user" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('name') or d.get('email') or '')")
+          fi
+          if [ -z "${U}" ]; then
+            echo "::error::Set Actions variable JF_DOCKER_USERNAME or allow the token to call /api/security/user."
+            exit 1
+          fi
+          DOCKER_USERNAME="${U}" python3 -c 'import base64,json,os; from pathlib import Path; h=os.environ["JF_REGISTRY_HOST"].strip(); u=os.environ["DOCKER_USERNAME"].strip(); t=os.environ["JF_ACCESS_TOKEN"].strip(); b=base64.b64encode((u+":"+t).encode()).decode(); c={"auths":{h:{"auth":b},"http://"+h:{"auth":b}}}; p=Path.home()/".docker"; p.mkdir(parents=True,exist_ok=True); (p/"config.json").write_text(json.dumps(c),encoding="utf-8")'
+
+      - name: Build container image
+        env:
+          DOCKER_DEV_REPO: ${{ vars.DOCKER_DEV_REPO }}
+          JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
+        run: |
+          set -euo pipefail
+          test -n "${JF_REGISTRY_HOST:-}" || { echo "::error::JF_REGISTRY_HOST is empty; check JF_HOST / JF_HOST_CLI."; exit 1; }
+          test -n "${DOCKER_DEV_REPO}" || { echo "::error::Set Actions variable DOCKER_DEV_REPO."; exit 1; }
+          DOCKER_DEV_REPO="${DOCKER_DEV_REPO#*/}"
+          IMAGE_REF="${JF_REGISTRY_HOST}/${DOCKER_DEV_REPO}/${IMAGE_NAME}:${IMAGE_VERSION}"
+          echo "DOCKER_IMAGE_REF=${IMAGE_REF}" >> "${GITHUB_ENV}"
+          jf docker build \
+            --file "${GITHUB_WORKSPACE}/Dockerfile.artifactory" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --build-arg VCS_REF="${GITHUB_SHA}" \
+            --build-arg IMAGE_VERSION="${IMAGE_VERSION}" \
+            --build-name="${BUILD_NAME}" \
+            --build-number="${BUILD_NUMBER}" \
+            --project="${JFROG_PROJECT}" \
+            --tag "${IMAGE_REF}" \
+            "${RUNNER_TEMP}/juice-shop-image-context"
+
+      - name: Scan image locally with Xray
+        run: jf docker scan "${DOCKER_IMAGE_REF}"
+
+      - name: Push image to Artifactory
+        env:
+          JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
+        run: |
+          set -euo pipefail
+          jf docker push "${DOCKER_IMAGE_REF}" \
+            --build-name="${BUILD_NAME}" \
+            --build-number="${BUILD_NUMBER}" \
+            --project="${JFROG_PROJECT}"
+          jf rt bce --project "${JFROG_PROJECT}"
+          jf rt bag --project "${JFROG_PROJECT}"
+          jf rt bp "${BUILD_NAME}" "${BUILD_NUMBER}" --project "${JFROG_PROJECT}"

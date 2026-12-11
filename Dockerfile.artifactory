@@ -1,0 +1,18 @@
+FROM gcr.io/distroless/nodejs24-debian13
+ARG BUILD_DATE
+ARG VCS_REF
+ARG IMAGE_VERSION
+LABEL maintainer="OWASP Juice Shop contributors" \
+    org.opencontainers.image.title="OWASP Juice Shop" \
+    org.opencontainers.image.description="Probably the most modern and sophisticated insecure web application" \
+    org.opencontainers.image.licenses="MIT" \
+    org.opencontainers.image.version=$IMAGE_VERSION \
+    org.opencontainers.image.url="https://owasp-juice.shop" \
+    org.opencontainers.image.source="https://github.com/juice-shop/juice-shop" \
+    org.opencontainers.image.revision=$VCS_REF \
+    org.opencontainers.image.created=$BUILD_DATE
+WORKDIR /juice-shop
+COPY --chown=65532:0 . .
+USER 65532
+EXPOSE 3000
+CMD ["/juice-shop/build/app.js"]
