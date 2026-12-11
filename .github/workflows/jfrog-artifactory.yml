@@ -157,6 +157,29 @@ jobs:
             echo "::endgroup::"
           done
 
+      - name: Probe npm credential propagation after install failure
+        if: failure()
+        run: |
+          set -u
+          probe="$(mktemp -d)"
+          cd "${probe}"
+          mkdir sub
+          echo '{"name":"sub","version":"1.0.0"}' > sub/package.json
+          echo '{"name":"probe","version":"1.0.0","scripts":{"postinstall":"node probe.js"}}' > package.json
+          echo '{"name":"probe","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"probe","version":"1.0.0"}}}' > package-lock.json
+          cat > probe.js <<'JS'
+          const { spawnSync } = require('child_process')
+          const keys = Object.keys(process.env).filter(k => /^npm_config_(registry|userconfig|\/\/)/i.test(k))
+          console.log('lifecycle env keys:', keys.map(k => k.replace(/:_auth.*/, ':_auth*')).join(' , '))
+          console.log('project .npmrc keys:', spawnSync('sh', ['-c', "sed -E 's/=.*$/=<redacted>/' .npmrc 2>&1 | cut -c1-150"], { encoding: 'utf8' }).stdout.trim())
+          for (const args of [['view', 'tslib@2.8.1', 'version'], ['config', 'get', 'registry']]) {
+            const r = spawnSync(process.execPath, [process.env.npm_execpath, ...args], { cwd: __dirname + '/sub', encoding: 'utf8' })
+            console.log('nested npm', args.join(' '), '-> status', r.status, (r.stdout || '').trim().replace(/\/\/[^@\/ ]*@/, '//***@'), (r.stderr || '').split('\n').filter(x => /E4|ENEED/.test(x)).slice(0, 2).join(' | '))
+          }
+          JS
+          jf npm-config --server-id-resolve=setup-jfrog-cli-server --repo-resolve="${NPM_REPO_RESOLVE}"
+          jf npm ci 2>&1 | grep -E "lifecycle env keys|project .npmrc|nested npm" || true
+
       - name: Audit npm dependencies with Xray
         run: jf audit --npm --licenses --format=table --fail=false
 
