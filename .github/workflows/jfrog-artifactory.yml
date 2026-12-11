@@ -140,6 +140,7 @@ jobs:
           # npm_config_//host/...:_authToken variable set by jf. Provide the token through the user .npmrc instead.
           if [ "${IAP_USE_WIF}" != "true" ]; then
             echo "//${JF_PUBLIC_HOST}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}' >> "${HOME}/.npmrc"
+            trap 'rm -f "${HOME}/.npmrc"' EXIT
           fi
           for attempt in 1 2 3; do
             if jf npm ci \
@@ -153,7 +154,10 @@ jobs:
           done
           exit 1
 
-      - name: Show npm debug logs after install failure
+      - name: Audit npm dependencies with Xray
+        run: jf audit --npm --licenses --format=table --fail=false
+
+      - name: Show npm debug logs after a failure
         if: failure()
         run: |
           echo "node $(node --version), npm $(npm --version), jf $(jf --version)"
@@ -163,9 +167,6 @@ jobs:
               | sed -E 's/(Bearer |_authToken=)[^ ]+/\1***/g' | cut -c1-300 | tail -40
             echo "::endgroup::"
           done
-
-      - name: Audit npm dependencies with Xray
-        run: jf audit --npm --licenses --format=table --fail=false
 
       - name: Build Juice Shop and generate SBOM
         run: |
