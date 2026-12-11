@@ -11,18 +11,22 @@ permissions:
   id-token: write
 
 env:
-  BUILD_NAME: JuiceShop_build_with_npm
-  BUILD_NUMBER: ${{ github.run_number }}
-  JFROG_CLI_BUILD_NAME: JuiceShop_build_with_npm
-  JFROG_CLI_BUILD_NUMBER: ${{ github.run_number }}
   NODE_OPTIONS: --max_old_space_size=4096
 
 jobs:
   build-and-publish:
     name: Build, scan and publish to Artifactory
     runs-on: ubuntu-latest
-    environment: artifactory
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [solenglatest, myjfrog, artifactory]
+    environment: ${{ matrix.environment }}
     env:
+      BUILD_NAME: JuiceShop_build_with_npm_${{ matrix.environment }}
+      BUILD_NUMBER: ${{ github.run_number }}
+      JFROG_CLI_BUILD_NAME: JuiceShop_build_with_npm_${{ matrix.environment }}
+      JFROG_CLI_BUILD_NUMBER: ${{ github.run_number }}
       JF_PUBLIC_HOST: ${{ vars.JF_HOST }}
       JF_PUBLIC_URL: ${{ vars.JF_HOST != '' && format('https://{0}/', vars.JF_HOST) || '' }}
       JF_IAP_PROXY_MODE: "false"
