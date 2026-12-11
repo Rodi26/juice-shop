@@ -132,10 +132,17 @@ jobs:
       - name: Install npm dependencies through Artifactory
         env:
           JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
+          IAP_USE_WIF: ${{ vars.IAP_USE_WIF }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
         run: |
           set -euo pipefail
+          # The postinstall script runs a second npm ci in frontend/, which only receives the registry from jf.
+          npm_auth_env=()
+          if [ "${IAP_USE_WIF}" != "true" ]; then
+            npm_auth_env=("npm_config_//${JF_PUBLIC_HOST}/artifactory/api/npm/${NPM_REPO_RESOLVE}/:_authToken=${JF_ACCESS_TOKEN}")
+          fi
           for attempt in 1 2 3; do
-            if jf npm ci \
+            if env "${npm_auth_env[@]}" jf npm ci \
               --build-name="${BUILD_NAME}" \
               --build-number="${BUILD_NUMBER}" \
               --project="${JFROG_PROJECT}"; then
