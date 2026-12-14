@@ -109,9 +109,13 @@ jobs:
           }
 
           for i in 1 2 3 4 5; do
-            code=$(curl -sS -H "${auth}" -o "${work}/plain-${i}.tgz" -w "%{http_code}" "${base}/artifactory/api/npm/${repo}/${pkg}/-/${tgz}") || code="curl-error"
+            code=$(curl -sS -H "${auth}" -D "${work}/headers-${i}.txt" -o "${work}/plain-${i}.tgz" -w "%{http_code}" "${base}/artifactory/api/npm/${repo}/${pkg}/-/${tgz}") || code="curl-error"
             check "plain #${i} (HTTP ${code})" "${work}/plain-${i}.tgz"
+            if [ "${code}" != "200" ]; then
+              echo "plain #${i} body: $(head -c 300 "${work}/plain-${i}.tgz" | tr '\r\n' '  ')"
+            fi
           done
+          grep -i -v -E "^(set-cookie|authorization|proxy-authorization):" "${work}/headers-1.txt" | head -20
           for i in 1 2 3 4 5; do
             code=$(curl -sS --compressed -H "${auth}" -o "${work}/gz-${i}.tgz" -w "%{http_code}" "${base}/artifactory/api/npm/${repo}/${pkg}/-/${tgz}") || code="curl-error"
             check "--compressed #${i} (HTTP ${code})" "${work}/gz-${i}.tgz"
