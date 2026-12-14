@@ -80,40 +80,73 @@ jobs:
         env:
           JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
         run: |
-          set -uo pipefail
-          base="${JF_URL%/}"
-          repo="${NPM_REPO_RESOLVE}"
-          work="$(mktemp -d)"
-          trap 'rm -rf "${work}"' EXIT
-          auth="Authorization: Bearer ${JF_ACCESS_TOKEN}"
+          node - <<'EOF'
+          const http = require('node:http')
+          const crypto = require('node:crypto')
+          const zlib = require('node:zlib')
+          const fs = require('node:fs')
 
-          probe() {
-            local pkg="$1" ver="$2" tgz dir expected code got magic i
-            tgz="${pkg}-${ver}.tgz"
-            dir="${work}/${pkg}"
-            mkdir -p "${dir}"
-            curl -sS -H "${auth}" -o "${dir}/packument.json" -w "packument HTTP %{http_code}\n" "${base}/artifactory/api/npm/${repo}/${pkg}"
-            expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["versions"][sys.argv[2]]["dist"]["integrity"])' "${dir}/packument.json" "${ver}" 2>/dev/null) || expected=""
-            echo "[${pkg}@${ver}] expected integrity: ${expected:-unavailable}"
-            for i in 1 2 3; do
-              code=$(curl -sS -H "${auth}" -D "${dir}/headers-${i}.txt" -o "${dir}/plain-${i}.tgz" -w "%{http_code}" "${base}/artifactory/api/npm/${repo}/${pkg}/-/${tgz}") || code="curl-error"
-              got="sha512-$(openssl dgst -sha512 -binary "${dir}/plain-${i}.tgz" | base64 -w0)"
-              magic=$(head -c 4 "${dir}/plain-${i}.tgz" | od -An -tx1 | tr -d ' \n')
-              if [ "${got}" = "${expected}" ]; then result="OK"; else result="MISMATCH"; fi
-              echo "[${pkg}] plain #${i}: HTTP ${code}, $(wc -c < "${dir}/plain-${i}.tgz") bytes, first bytes ${magic}, ${result}"
-            done
-            echo "[${pkg}] response headers (plain #1):"
-            grep -i -E "^(content-|transfer-|x-artifactory-curation)" "${dir}/headers-1.txt" | tr -d '\r' || true
-            for i in 1 2 3; do
-              code=$(curl -sS --compressed -H "${auth}" -o "${dir}/gz-${i}.tgz" -w "%{http_code}" "${base}/artifactory/api/npm/${repo}/${pkg}/-/${tgz}") || code="curl-error"
-              got="sha512-$(openssl dgst -sha512 -binary "${dir}/gz-${i}.tgz" | base64 -w0)"
-              if [ "${got}" = "${expected}" ]; then result="OK"; else result="MISMATCH"; fi
-              echo "[${pkg}] --compressed #${i}: HTTP ${code}, $(wc -c < "${dir}/gz-${i}.tgz") bytes, ${result}"
-            done
+          const base = process.env.JF_URL.replace(/\/$/, '')
+          const repo = process.env.NPM_REPO_RESOLVE
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'))
+          const pkgs = Object.entries(lock.packages)
+            .filter(([key, v]) => key.startsWith('node_modules/') && v.resolved && v.integrity?.startsWith('sha512-'))
+            .slice(0, 80)
+            .map(([key, v]) => {
+              const name = v.name ?? key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length)
+              return { name, version: v.version, integrity: v.integrity }
+            })
+
+          function get (agent, pkg) {
+            const file = `${pkg.name.split('/').pop()}-${pkg.version}.tgz`
+            const url = `${base}/artifactory/api/npm/${repo}/${pkg.name}/-/${file}`
+            return new Promise(resolve => {
+              const req = http.get(url, {
+                agent,
+                headers: {
+                  authorization: `Bearer ${process.env.JF_ACCESS_TOKEN}`,
+                  'accept-encoding': 'gzip,deflate',
+                  'user-agent': 'npm/11 node/v24 diag'
+                }
+              }, res => {
+                const chunks = []
+                res.on('data', c => chunks.push(c))
+                res.on('end', () => {
+                  let body = Buffer.concat(chunks)
+                  const enc = res.headers['content-encoding'] ?? 'none'
+                  if (enc === 'gzip') body = zlib.gunzipSync(body)
+                  const got = 'sha512-' + crypto.createHash('sha512').update(body).digest('base64')
+                  resolve({ status: res.statusCode, enc, ok: got === pkg.integrity, size: body.length, head: body.subarray(0, 4).toString('hex'), name: `${pkg.name}@${pkg.version}`, announced: res.headers['content-length'] })
+                })
+                res.on('error', e => resolve({ error: e.code ?? e.message, name: pkg.name }))
+              })
+              req.setTimeout(120000, () => req.destroy(new Error('timeout')))
+              req.on('error', e => resolve({ error: e.code ?? e.message, name: pkg.name }))
+            })
           }
 
-          probe zod 4.4.3
-          probe source-map 0.6.1
+          async function run (label, agentOptions) {
+            const agent = new http.Agent(agentOptions)
+            const results = await Promise.all(pkgs.map(p => get(agent, p)))
+            agent.destroy()
+            const ok = results.filter(r => r.ok).length
+            const non200 = results.filter(r => r.status && r.status !== 200)
+            const bad = results.filter(r => r.status === 200 && !r.ok)
+            const errors = results.filter(r => r.error)
+            const encodings = [...new Set(results.map(r => r.enc).filter(Boolean))].join(',')
+            console.log(`${label}: ${ok}/${results.length} OK, ${bad.length} mismatch, ${non200.length} non-200, ${errors.length} errors, content-encoding=${encodings}`)
+            for (const r of bad.slice(0, 5)) console.log(`  mismatch ${r.name}: ${r.size} bytes (announced ${r.announced}), first bytes ${r.head}`)
+            for (const r of non200.slice(0, 3)) console.log(`  HTTP ${r.status} ${r.name}`)
+            for (const r of errors.slice(0, 3)) console.log(`  error ${r.error} ${r.name}`)
+          }
+
+          ;(async () => {
+            console.log(`${pkgs.length} tarballs from package-lock.json`)
+            await run('keep-alive, 1 socket ', { keepAlive: true, maxSockets: 1 })
+            await run('keep-alive, 5 sockets', { keepAlive: true, maxSockets: 5 })
+            await run('no keep-alive, 5 sockets', { keepAlive: false, maxSockets: 5 })
+          })()
+          EOF
 
       - name: Set up JFrog CLI
         uses: jfrog/setup-jfrog-cli@v4
@@ -197,6 +230,16 @@ jobs:
             sleep 30
           done
           exit 1
+
+      - name: Show IAP proxy errors
+        if: ${{ always() && vars.IAP_USE_WIF == 'true' }}
+        continue-on-error: true
+        run: |
+          log=/tmp/iap-jf-proxy.log
+          test -f "${log}" || { echo "no proxy log"; exit 0; }
+          echo "requests: $(grep -c '"GET ' "${log}")"
+          echo "truncated upstream bodies: $(grep -c 'upstream truncated' "${log}")"
+          grep -E 'upstream truncated|Error|Exception' "${log}" | sort | uniq -c | sort -rn | head -20
 
       - name: Audit npm dependencies with Xray
         run: jf audit --npm --licenses --format=table --fail=false
