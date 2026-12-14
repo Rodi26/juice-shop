@@ -19,6 +19,8 @@ Environment:
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.client
 import os
 import ssl
@@ -180,6 +182,8 @@ class ForwardHandler(BaseHTTPRequestHandler):
     def _forward_response(self, resp: http.client.HTTPResponse) -> None:
         """Stream upstream body; buffer only when Content-Length is unknown (rare for registry)."""
         clen_hdr = resp.getheader("Content-Length")
+        watch_zod = "/zod/-/zod-4.4.3.tgz" in normalize_request_target(self.path)
+        digest = hashlib.sha512() if watch_zod else None
         buffered: Optional[bytes] = None
         if clen_hdr is None:
             buffered = resp.read()
@@ -203,8 +207,18 @@ class ForwardHandler(BaseHTTPRequestHandler):
                 chunk = resp.read(min(1024 * 1024, remaining))
                 if not chunk:
                     break
+                if digest is not None:
+                    digest.update(chunk)
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
+            if digest is not None:
+                print(
+                    f"[iap-jf-forward-proxy] zod upstream status={resp.status} "
+                    f"bytes={n - remaining}/{n} encoding={resp.getheader('Content-Encoding')} "
+                    f"sha512-{base64.b64encode(digest.digest()).decode()}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if remaining > 0 and self.command != "HEAD" and resp.status not in (204, 304):
                 # Upstream closed early: drop the client connection so it fails and retries
                 # instead of waiting for the missing bytes on a keep-alive socket.
@@ -220,6 +234,15 @@ class ForwardHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if buffered:
             self.wfile.write(buffered)
+        if digest is not None:
+            digest.update(buffered)
+            print(
+                f"[iap-jf-forward-proxy] zod upstream status={resp.status} "
+                f"bytes={len(buffered)} encoding={resp.getheader('Content-Encoding')} "
+                f"sha512-{base64.b64encode(digest.digest()).decode()}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def do_GET(self) -> None:
         self._forward()
