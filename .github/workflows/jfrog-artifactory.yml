@@ -82,7 +82,6 @@ jobs:
         run: node scripts/iap-diagnostic.js
 
       - name: Set up JFrog CLI
-        if: ${{ github.event_name != 'workflow_dispatch' }}
         uses: jfrog/setup-jfrog-cli@v4
         with:
           version: 2.92.0
@@ -139,6 +138,32 @@ jobs:
           jf npm-config \
             --server-id-resolve=setup-jfrog-cli-server \
             --repo-resolve="${NPM_REPO_RESOLVE}"
+
+      - name: Reproduce npm install under IAP load
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
+        run: |
+          set -euo pipefail
+          jf npm-config \
+            --server-id-resolve=setup-jfrog-cli-server \
+            --repo-resolve="${NPM_REPO_RESOLVE}"
+          export npm_config_maxsockets=5
+          log="${RUNNER_TEMP}/iap-npm-ci.log"
+          set +e
+          jf npm ci \
+            --build-name="${BUILD_NAME}" \
+            --build-number="${BUILD_NUMBER}" \
+            --project="${JFROG_PROJECT}" > "${log}" 2>&1
+          rc=$?
+          set -e
+          echo "jf npm ci exit code: ${rc}"
+          echo "First npm archive warnings:"
+          grep -E 'npm warn tarball|npm error|Error]' "${log}" | head -20 || true
+          echo "Last npm errors:"
+          grep -E 'npm warn tarball|npm error|Error]' "${log}" | tail -20 || true
+          echo "TAR_ENTRY_INVALID count: $(grep -c 'TAR_ENTRY_INVALID' "${log}" || true)"
+          exit "${rc}"
 
       - name: Install npm dependencies through Artifactory
         if: ${{ github.event_name != 'workflow_dispatch' }}
