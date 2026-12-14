@@ -132,8 +132,16 @@ jobs:
       - name: Install npm dependencies through Artifactory
         env:
           JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
+          IAP_USE_WIF: ${{ vars.IAP_USE_WIF }}
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
         run: |
           set -euo pipefail
+          # The postinstall script runs a second npm ci in frontend/ through sh (dash), which drops the
+          # npm_config_//host/...:_authToken variable set by jf. Provide the token through the user .npmrc instead.
+          if [ "${IAP_USE_WIF}" != "true" ]; then
+            echo "//${JF_PUBLIC_HOST}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}' >> "${HOME}/.npmrc"
+            trap 'rm -f "${HOME}/.npmrc"' EXIT
+          fi
           for attempt in 1 2 3; do
             if jf npm ci \
               --build-name="${BUILD_NAME}" \
