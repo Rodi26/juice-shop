@@ -74,6 +74,49 @@ jobs:
           workload_identity_provider: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}
           gcp_wif_service_account: ${{ secrets.GCP_WIF_SERVICE_ACCOUNT }}
 
+      - name: Diagnose IAP download integrity (zod@4.4.3)
+        if: ${{ vars.IAP_USE_WIF == 'true' }}
+        continue-on-error: true
+        env:
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        run: |
+          set -uo pipefail
+          base="${JF_URL%/}"
+          repo="${NPM_REPO_RESOLVE}"
+          pkg="zod"
+          ver="4.4.3"
+          tgz="${pkg}-${ver}.tgz"
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          auth="Authorization: Bearer ${JF_ACCESS_TOKEN}"
+
+          curl -sS -H "${auth}" -o "${work}/packument.json" -w "packument HTTP %{http_code}\n" "${base}/artifactory/api/npm/${repo}/${pkg}"
+          expected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["versions"][sys.argv[2]]["dist"]["integrity"])' "${work}/packument.json" "${ver}" 2>/dev/null) || expected=""
+          echo "expected integrity (packument): ${expected:-unavailable}"
+
+          curl -sS -H "${auth}" -o "${work}/storage.json" -w "storage checksum HTTP %{http_code}\n" "${base}/artifactory/api/storage/${repo}/${pkg}/-/${tgz}?checksum" || true
+          stored_sha256=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checksums"]["sha256"])' "${work}/storage.json" 2>/dev/null) || stored_sha256=""
+          echo "stored sha256 (Artifactory storage): ${stored_sha256:-unavailable}"
+
+          check() {
+            local label="$1" file="$2" got
+            got="sha512-$(openssl dgst -sha512 -binary "${file}" | base64 -w0)"
+            if [ "${got}" = "${expected}" ]; then
+              echo "${label}: OK ($(wc -c < "${file}") bytes)"
+            else
+              echo "${label}: MISMATCH ($(wc -c < "${file}") bytes, got ${got:0:24}...)"
+            fi
+          }
+
+          for i in 1 2 3 4 5; do
+            code=$(curl -sS -H "${auth}" -o "${work}/plain-${i}.tgz" -w "%{http_code}" "${base}/artifactory/api/npm/${repo}/${pkg}/-/${tgz}") || code="curl-error"
+            check "plain #${i} (HTTP ${code})" "${work}/plain-${i}.tgz"
+          done
+          for i in 1 2 3 4 5; do
+            code=$(curl -sS --compressed -H "${auth}" -o "${work}/gz-${i}.tgz" -w "%{http_code}" "${base}/artifactory/api/npm/${repo}/${pkg}/-/${tgz}") || code="curl-error"
+            check "--compressed #${i} (HTTP ${code})" "${work}/gz-${i}.tgz"
+          done
+
       - name: Set up JFrog CLI
         uses: jfrog/setup-jfrog-cli@v4
         with:
