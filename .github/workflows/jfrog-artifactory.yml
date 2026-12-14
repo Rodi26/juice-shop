@@ -182,6 +182,9 @@ jobs:
           if [ "${IAP_USE_WIF}" != "true" ]; then
             echo "//${JF_PUBLIC_HOST}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}' >> "${HOME}/.npmrc"
             trap 'rm -f "${HOME}/.npmrc"' EXIT
+          else
+            # Fewer parallel downloads through the IAP proxy and the remote repository (npm default: 15).
+            export npm_config_maxsockets=5
           fi
           for attempt in 1 2 3; do
             if jf npm ci \

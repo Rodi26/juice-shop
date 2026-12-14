@@ -205,6 +205,14 @@ class ForwardHandler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
+            if remaining > 0 and self.command != "HEAD" and resp.status not in (204, 304):
+                # Upstream closed early: drop the client connection so it fails and retries
+                # instead of waiting for the missing bytes on a keep-alive socket.
+                self.close_connection = True
+                print(
+                    f"[iap-jf-forward-proxy] upstream truncated {self.path}: {remaining} of {n} bytes missing",
+                    file=sys.stderr,
+                )
             return
 
         assert buffered is not None
