@@ -159,6 +159,7 @@ jobs:
         env:
           JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
         run: |
+          set +e
           set -uo pipefail
           for variant in streaming:18081 buffered:18082; do
             name="${variant%%:*}"
@@ -176,6 +177,8 @@ jobs:
               --maxsockets=5 > "${log}" 2>&1
             rc=$?
             echo "${name} proxy: exit=${rc} corrupted-warnings=$(grep -c 'seems to be corrupted' "${log}") TAR_ENTRY_INVALID=$(grep -c 'TAR_ENTRY_INVALID' "${log}") EINTEGRITY=$(grep -c 'EINTEGRITY' "${log}")"
+            grep -m3 'seems to be corrupted' "${log}" | cut -c1-160
+            grep -m3 -E 'npm error' "${log}" | cut -c1-200
             rm -f "${cfg}"
           done
 
