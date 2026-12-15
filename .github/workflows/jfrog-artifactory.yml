@@ -141,6 +141,10 @@ jobs:
           if [ "${IAP_USE_WIF}" != "true" ]; then
             echo "//${JF_PUBLIC_HOST}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}' >> "${HOME}/.npmrc"
             trap 'rm -f "${HOME}/.npmrc"' EXIT
+          else
+            # The packument announces tarball URLs on the public IAP host, which npm would fetch without the IAP
+            # credential and receive the Google sign-in page. Have npm fetch them through the local forward proxy.
+            export npm_config_replace_registry_host=always
           fi
           for attempt in 1 2 3; do
             if jf npm ci \
