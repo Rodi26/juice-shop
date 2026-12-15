@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        environment: [solenglatest, myjfrog, artifactory]
+        environment: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["artifactory"]' || '["solenglatest","myjfrog","artifactory"]') }}
     environment: ${{ matrix.environment }}
     env:
       BUILD_NAME: JuiceShop_build_with_npm_${{ matrix.environment }}
@@ -74,6 +74,27 @@ jobs:
           workload_identity_provider: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}
           gcp_wif_service_account: ${{ secrets.GCP_WIF_SERVICE_ACCOUNT }}
 
+      - name: Start buffered IAP proxy for comparison
+        if: ${{ vars.IAP_USE_WIF == 'true' && github.event_name == 'workflow_dispatch' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          JF_UPSTREAM_HOST="${JF_PUBLIC_HOST}" JF_IAP_PROXY_BIND=127.0.0.1:18082 \
+            nohup python3 scripts/iap-jf-forward-proxy-buffered.py >> /tmp/iap-jf-proxy-buffered.log 2>&1 &
+          for _ in $(seq 1 100); do
+            (echo >/dev/tcp/127.0.0.1/18082) 2>/dev/null && break
+            sleep 0.1
+          done
+          (echo >/dev/tcp/127.0.0.1/18082) 2>/dev/null || { cat /tmp/iap-jf-proxy-buffered.log; exit 1; }
+          echo "JF_BUFFERED_URL=http://127.0.0.1:18082/" >> "${GITHUB_ENV}"
+
+      - name: Diagnose IAP download integrity
+        if: ${{ vars.IAP_USE_WIF == 'true' }}
+        continue-on-error: true
+        env:
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        run: node scripts/iap-diagnostic.js
+
       - name: Set up JFrog CLI
         uses: jfrog/setup-jfrog-cli@v4
         with:
@@ -83,6 +104,7 @@ jobs:
           JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
 
       - name: Verify Artifactory connection
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
           JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
           JF_HAVE_CLI_HOST: ${{ vars.JF_HOST_CLI != '' }}
@@ -110,6 +132,7 @@ jobs:
           fi
 
       - name: Read Juice Shop image version
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         run: |
           python3 - <<'PY' >> "${GITHUB_ENV}"
           import json
@@ -120,6 +143,7 @@ jobs:
           PY
 
       - name: Configure npm to resolve through Artifactory
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
           NPM_REPO_RESOLVE: ${{ vars.NPM_DEV_REPO_RESOLVE }}
         run: |
@@ -129,7 +153,61 @@ jobs:
             --server-id-resolve=setup-jfrog-cli-server \
             --repo-resolve="${NPM_REPO_RESOLVE}"
 
+      - name: Test replace-registry-host=always through the streaming proxy
+        if: ${{ github.event_name == 'workflow_dispatch' && vars.IAP_USE_WIF == 'true' }}
+        continue-on-error: true
+        env:
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        run: |
+          set +e
+          set -uo pipefail
+          registry="http://127.0.0.1:18081/artifactory/api/npm/${NPM_REPO_RESOLVE}/"
+          cfg="${RUNNER_TEMP}/npmrc-always"
+          log="${RUNNER_TEMP}/npm-always.log"
+          {
+            echo "registry=${registry}"
+            echo "//127.0.0.1:18081/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}'
+          } > "${cfg}"
+          rm -rf node_modules
+          timeout 900 npm ci --ignore-scripts --no-audit --no-fund \
+            --replace-registry-host=always \
+            --userconfig "${cfg}" --cache "${RUNNER_TEMP}/npm-cache-always" \
+            --maxsockets=5 > "${log}" 2>&1
+          rc=$?
+          echo "replace-registry-host=always: exit=${rc} corrupted-warnings=$(grep -c 'seems to be corrupted' "${log}") TAR_ENTRY_INVALID=$(grep -c 'TAR_ENTRY_INVALID' "${log}") EINTEGRITY=$(grep -c 'EINTEGRITY' "${log}")"
+          echo "installed top-level packages: $(find node_modules -maxdepth 1 -mindepth 1 -type d | wc -l), zod present: $(test -f node_modules/zod/package.json && echo yes || echo no)"
+          tail -n 5 "${log}" | cut -c1-200
+          rm -f "${cfg}"
+          exit "${rc}"
+
+      - name: Reproduce npm install under IAP load
+        if: ${{ false }}
+        env:
+          JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
+        run: |
+          set -euo pipefail
+          jf npm-config \
+            --server-id-resolve=setup-jfrog-cli-server \
+            --repo-resolve="${NPM_REPO_RESOLVE}"
+          export npm_config_maxsockets=5
+          log="${RUNNER_TEMP}/iap-npm-ci.log"
+          set +e
+          jf npm ci \
+            --build-name="${BUILD_NAME}" \
+            --build-number="${BUILD_NUMBER}" \
+            --project="${JFROG_PROJECT}" > "${log}" 2>&1
+          rc=$?
+          set -e
+          echo "jf npm ci exit code: ${rc}"
+          echo "First npm archive warnings:"
+          grep -E 'npm warn tarball|npm error|Error]' "${log}" | head -20 || true
+          echo "Last npm errors:"
+          grep -E 'npm warn tarball|npm error|Error]' "${log}" | tail -20 || true
+          echo "TAR_ENTRY_INVALID count: $(grep -c 'TAR_ENTRY_INVALID' "${log}" || true)"
+          exit "${rc}"
+
       - name: Install npm dependencies through Artifactory
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
           JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
           IAP_USE_WIF: ${{ vars.IAP_USE_WIF }}
@@ -141,6 +219,9 @@ jobs:
           if [ "${IAP_USE_WIF}" != "true" ]; then
             echo "//${JF_PUBLIC_HOST}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}' >> "${HOME}/.npmrc"
             trap 'rm -f "${HOME}/.npmrc"' EXIT
+          else
+            # Fewer parallel downloads through the IAP proxy and the remote repository (npm default: 15).
+            export npm_config_maxsockets=5
           fi
           for attempt in 1 2 3; do
             if jf npm ci \
@@ -154,22 +235,37 @@ jobs:
           done
           exit 1
 
+      - name: Show IAP proxy errors
+        if: ${{ always() && vars.IAP_USE_WIF == 'true' }}
+        continue-on-error: true
+        run: |
+          log=/tmp/iap-jf-proxy.log
+          test -f "${log}" || { echo "no proxy log"; exit 0; }
+          echo "requests: $(grep -c '"GET ' "${log}")"
+          echo "truncated upstream bodies: $(grep -c 'upstream truncated' "${log}")"
+          grep -E 'upstream truncated|Error|Exception' "${log}" | sort | uniq -c | sort -rn | head -20
+
       - name: Audit npm dependencies with Xray
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         run: jf audit --npm --licenses --format=table --fail=false
 
       - name: Build Juice Shop and generate SBOM
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         run: |
           set -euo pipefail
           npm run build
           npm run sbom
 
       - name: Keep only production dependencies
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         run: npm prune --omit=dev
 
       - name: Stage runtime image context
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         run: bash scripts/stage-artifactory-image.sh "${RUNNER_TEMP}/juice-shop-image-context"
 
       - name: Configure Docker authentication
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
           JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
         run: |
@@ -185,6 +281,7 @@ jobs:
           DOCKER_USERNAME="${U}" python3 -c 'import base64,json,os; from pathlib import Path; h=os.environ["JF_REGISTRY_HOST"].strip(); u=os.environ["DOCKER_USERNAME"].strip(); t=os.environ["JF_ACCESS_TOKEN"].strip(); b=base64.b64encode((u+":"+t).encode()).decode(); c={"auths":{h:{"auth":b},"http://"+h:{"auth":b}}}; p=Path.home()/".docker"; p.mkdir(parents=True,exist_ok=True); (p/"config.json").write_text(json.dumps(c),encoding="utf-8")'
 
       - name: Build container image
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
           DOCKER_DEV_REPO: ${{ vars.DOCKER_DEV_REPO }}
           JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
@@ -207,9 +304,11 @@ jobs:
             "${RUNNER_TEMP}/juice-shop-image-context"
 
       - name: Scan image locally with Xray
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         run: jf docker scan "${DOCKER_IMAGE_REF}"
 
       - name: Push image to Artifactory
+        if: ${{ github.event_name != 'workflow_dispatch' }}
         env:
           JFROG_PROJECT: ${{ vars.JFROG_PROJECT }}
         run: |
