@@ -153,34 +153,32 @@ jobs:
             --server-id-resolve=setup-jfrog-cli-server \
             --repo-resolve="${NPM_REPO_RESOLVE}"
 
-      - name: Compare plain npm ci through streaming and buffered proxies
-        if: ${{ false }}
+      - name: Test replace-registry-host=always through the streaming proxy
+        if: ${{ github.event_name == 'workflow_dispatch' && vars.IAP_USE_WIF == 'true' }}
         continue-on-error: true
         env:
           JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
         run: |
           set +e
           set -uo pipefail
-          for variant in streaming:18081 buffered:18082; do
-            name="${variant%%:*}"
-            port="${variant##*:}"
-            registry="http://127.0.0.1:${port}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"
-            cfg="${RUNNER_TEMP}/npmrc-${name}"
-            log="${RUNNER_TEMP}/npm-${name}.log"
-            {
-              echo "registry=${registry}"
-              echo "//127.0.0.1:${port}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}'
-            } > "${cfg}"
-            rm -rf node_modules
-            timeout 600 npm ci --ignore-scripts --no-audit --no-fund \
-              --userconfig "${cfg}" --cache "${RUNNER_TEMP}/npm-cache-${name}" \
-              --maxsockets=5 > "${log}" 2>&1
-            rc=$?
-            echo "${name} proxy: exit=${rc} corrupted-warnings=$(grep -c 'seems to be corrupted' "${log}") TAR_ENTRY_INVALID=$(grep -c 'TAR_ENTRY_INVALID' "${log}") EINTEGRITY=$(grep -c 'EINTEGRITY' "${log}")"
-            grep -m3 'seems to be corrupted' "${log}" | cut -c1-160
-            grep -m3 -E 'npm error' "${log}" | cut -c1-200
-            rm -f "${cfg}"
-          done
+          registry="http://127.0.0.1:18081/artifactory/api/npm/${NPM_REPO_RESOLVE}/"
+          cfg="${RUNNER_TEMP}/npmrc-always"
+          log="${RUNNER_TEMP}/npm-always.log"
+          {
+            echo "registry=${registry}"
+            echo "//127.0.0.1:18081/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}'
+          } > "${cfg}"
+          rm -rf node_modules
+          timeout 900 npm ci --ignore-scripts --no-audit --no-fund \
+            --replace-registry-host=always \
+            --userconfig "${cfg}" --cache "${RUNNER_TEMP}/npm-cache-always" \
+            --maxsockets=5 > "${log}" 2>&1
+          rc=$?
+          echo "replace-registry-host=always: exit=${rc} corrupted-warnings=$(grep -c 'seems to be corrupted' "${log}") TAR_ENTRY_INVALID=$(grep -c 'TAR_ENTRY_INVALID' "${log}") EINTEGRITY=$(grep -c 'EINTEGRITY' "${log}")"
+          echo "installed top-level packages: $(find node_modules -maxdepth 1 -mindepth 1 -type d | wc -l), zod present: $(test -f node_modules/zod/package.json && echo yes || echo no)"
+          tail -n 5 "${log}" | cut -c1-200
+          rm -f "${cfg}"
+          exit "${rc}"
 
       - name: Reproduce npm install under IAP load
         if: ${{ false }}
