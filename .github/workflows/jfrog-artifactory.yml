@@ -74,9 +74,23 @@ jobs:
           workload_identity_provider: ${{ secrets.WORKLOAD_IDENTITY_PROVIDER }}
           gcp_wif_service_account: ${{ secrets.GCP_WIF_SERVICE_ACCOUNT }}
 
+      - name: Start buffered IAP proxy for comparison
+        if: ${{ vars.IAP_USE_WIF == 'true' && github.event_name == 'workflow_dispatch' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          JF_UPSTREAM_HOST="${JF_PUBLIC_HOST}" JF_IAP_PROXY_BIND=127.0.0.1:18082 \
+            nohup python3 scripts/iap-jf-forward-proxy-buffered.py >> /tmp/iap-jf-proxy-buffered.log 2>&1 &
+          for _ in $(seq 1 100); do
+            (echo >/dev/tcp/127.0.0.1/18082) 2>/dev/null && break
+            sleep 0.1
+          done
+          (echo >/dev/tcp/127.0.0.1/18082) 2>/dev/null || { cat /tmp/iap-jf-proxy-buffered.log; exit 1; }
+          echo "JF_BUFFERED_URL=http://127.0.0.1:18082/" >> "${GITHUB_ENV}"
+
       - name: Diagnose IAP download integrity
         if: ${{ vars.IAP_USE_WIF == 'true' }}
-        continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
+        continue-on-error: true
         env:
           JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
         run: node scripts/iap-diagnostic.js
@@ -138,6 +152,32 @@ jobs:
           jf npm-config \
             --server-id-resolve=setup-jfrog-cli-server \
             --repo-resolve="${NPM_REPO_RESOLVE}"
+
+      - name: Compare plain npm ci through streaming and buffered proxies
+        if: ${{ github.event_name == 'workflow_dispatch' && vars.IAP_USE_WIF == 'true' }}
+        continue-on-error: true
+        env:
+          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
+        run: |
+          set -uo pipefail
+          for variant in streaming:18081 buffered:18082; do
+            name="${variant%%:*}"
+            port="${variant##*:}"
+            registry="http://127.0.0.1:${port}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"
+            cfg="${RUNNER_TEMP}/npmrc-${name}"
+            log="${RUNNER_TEMP}/npm-${name}.log"
+            {
+              echo "registry=${registry}"
+              echo "//127.0.0.1:${port}/artifactory/api/npm/${NPM_REPO_RESOLVE}/"':_authToken=${JF_ACCESS_TOKEN}'
+            } > "${cfg}"
+            rm -rf node_modules
+            timeout 600 npm ci --ignore-scripts --no-audit --no-fund \
+              --userconfig "${cfg}" --cache "${RUNNER_TEMP}/npm-cache-${name}" \
+              --maxsockets=5 > "${log}" 2>&1
+            rc=$?
+            echo "${name} proxy: exit=${rc} corrupted-warnings=$(grep -c 'seems to be corrupted' "${log}") TAR_ENTRY_INVALID=$(grep -c 'TAR_ENTRY_INVALID' "${log}") EINTEGRITY=$(grep -c 'EINTEGRITY' "${log}")"
+            rm -f "${cfg}"
+          done
 
       - name: Reproduce npm install under IAP load
         if: ${{ github.event_name == 'workflow_dispatch' }}

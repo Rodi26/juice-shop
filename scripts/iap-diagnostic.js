@@ -13,18 +13,20 @@ const proxyUrl = process.env.JF_URL
 const publicUrl = process.env.JF_PUBLIC_URL
 const accessToken = process.env.JF_ACCESS_TOKEN
 const iapJwt = process.env.IAP_GOOGLE_JWT
+const bufferedUrl = process.env.JF_BUFFERED_URL
 const repeats = 20
+const npmEncoding = 'gzip, deflate, br'
 
 if (![repo, proxyUrl, publicUrl, accessToken, iapJwt].every(Boolean)) {
   throw new Error('Missing npm repository, JFrog URL, public URL, or credentials')
 }
 
-function fetchBody (base, path, agent, directIap = false) {
+function fetchBody (base, path, agent, directIap = false, acceptEncoding = 'identity') {
   const url = new URL(path, base)
   const client = url.protocol === 'https:' ? https : http
   const headers = {
     authorization: `Bearer ${accessToken}`,
-    'accept-encoding': 'identity',
+    'accept-encoding': acceptEncoding,
     'user-agent': 'juice-shop-iap-integrity-diagnostic'
   }
   if (directIap) headers['proxy-authorization'] = `Bearer ${iapJwt}`
@@ -47,8 +49,9 @@ function fetchBody (base, path, agent, directIap = false) {
           const encoding = res.headers['content-encoding'] ?? 'identity'
           const body = encoding === 'gzip' ? zlib.gunzipSync(raw)
             : encoding === 'deflate' ? zlib.inflateSync(raw)
-              : encoding === 'identity' ? raw
-                : (() => { throw new Error(`unexpected content encoding ${encoding}`) })()
+              : encoding === 'br' ? zlib.brotliDecompressSync(raw)
+                : encoding === 'identity' ? raw
+                  : (() => { throw new Error(`unexpected content encoding ${encoding}`) })()
           resolve({
             status: res.statusCode,
             body,
@@ -90,17 +93,27 @@ async function main () {
   metadataAgent.destroy()
 
   let failures = 0
-  for (const [label, base, directIap, maxSockets] of [
-    ['local proxy, 1 socket', proxyUrl, false, 1],
-    ['local proxy, 5 sockets', proxyUrl, false, 5],
-    ['public IAP, 5 sockets', publicUrl, true, 5]
-  ]) {
+  const scenarios = [
+    ['local proxy, 1 socket', proxyUrl, false, 1, 'identity'],
+    ['local proxy, 5 sockets', proxyUrl, false, 5, 'identity'],
+    ['public IAP, 5 sockets', publicUrl, true, 5, 'identity'],
+    ['local proxy, 5 sockets, npm-like encoding', proxyUrl, false, 5, npmEncoding],
+    ['public IAP, 5 sockets, npm-like encoding', publicUrl, true, 5, npmEncoding]
+  ]
+  if (bufferedUrl) {
+    scenarios.push(
+      ['buffered proxy, 5 sockets', bufferedUrl, false, 5, 'identity'],
+      ['buffered proxy, 5 sockets, npm-like encoding', bufferedUrl, false, 5, npmEncoding]
+    )
+  }
+
+  for (const [label, base, directIap, maxSockets, acceptEncoding] of scenarios) {
     const agent = directIap
       ? new https.Agent({ keepAlive: true, maxSockets })
       : new http.Agent({ keepAlive: true, maxSockets })
     const results = await Promise.all(packages.flatMap(pkg =>
       Array.from({ length: repeats }, async () => {
-        const response = await fetchBody(base, pkg.path, agent, directIap)
+        const response = await fetchBody(base, pkg.path, agent, directIap, acceptEncoding)
         const digest = response.body
           ? `sha512-${crypto.createHash('sha512').update(response.body).digest('base64')}`
           : null
@@ -114,7 +127,12 @@ async function main () {
     agent.destroy()
     const bad = results.filter(r => r.status !== 200 || r.digest !== r.expected)
     failures += bad.length
-    console.log(`${label}: ${results.length - bad.length}/${results.length} valid`)
+    const encodings = {}
+    for (const result of results) {
+      const key = result.encoding ?? result.error ?? 'none'
+      encodings[key] = (encodings[key] ?? 0) + 1
+    }
+    console.log(`${label}: ${results.length - bad.length}/${results.length} valid, encodings ${JSON.stringify(encodings)}`)
     for (const result of bad.slice(0, 12)) {
       console.log(JSON.stringify({ package: result.package, status: result.status,
         error: result.error, bytes: result.bytes, rawBytes: result.rawBytes,
