@@ -71,6 +71,51 @@ function fetchBody (base, path, agent, directIap = false, acceptEncoding = 'iden
   })
 }
 
+function describeUrl (value) {
+  const url = new URL(value)
+  return `${url.protocol}//${url.host}${url.pathname}`
+}
+
+function hop (value, headers) {
+  const url = new URL(value)
+  const client = url.protocol === 'https:' ? https : http
+  return new Promise(resolve => {
+    const req = client.get(url, { headers }, res => {
+      const chunks = []
+      let size = 0
+      res.on('data', chunk => {
+        size += chunk.length
+        if (size <= 25 * 1024 * 1024) chunks.push(chunk)
+      })
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        location: res.headers.location,
+        type: res.headers['content-type'] ?? null,
+        encoding: res.headers['content-encoding'] ?? 'identity',
+        size,
+        head: Buffer.concat(chunks).subarray(0, 60).toString('latin1').replace(/[^\x20-\x7e]/g, '.')
+      }))
+      res.on('error', error => resolve({ error: error.code ?? error.message }))
+    })
+    req.setTimeout(60000, () => req.destroy(new Error('timeout')))
+    req.on('error', error => resolve({ error: error.code ?? error.message }))
+  })
+}
+
+async function probeTarballUrl (label, value, headers) {
+  let current = value
+  for (let i = 0; i < 6; i++) {
+    const result = await hop(current, i === 0 ? headers : { 'user-agent': headers['user-agent'] })
+    if (result.error) {
+      console.log(`${label} hop ${i}: ${describeUrl(current)} error ${result.error}`)
+      return
+    }
+    console.log(`${label} hop ${i}: ${describeUrl(current)} -> HTTP ${result.status}, type ${result.type}, encoding ${result.encoding}, ${result.size} bytes, starts with "${result.head}"${result.location ? `, redirect to ${describeUrl(new URL(result.location, current).toString())}` : ''}`)
+    if (!result.location) return
+    current = new URL(result.location, current).toString()
+  }
+}
+
 async function main () {
   const prefix = `/artifactory/api/npm/${repo}/`
   const metadataAgent = new http.Agent({ keepAlive: true, maxSockets: 1 })
@@ -87,6 +132,7 @@ async function main () {
     }
     packages.push({
       name, version, integrity,
+      tarball: packument.versions[version].dist.tarball,
       path: `${prefix}${name}/-/${name}-${version}.tgz`
     })
   }
@@ -140,6 +186,13 @@ async function main () {
         digest: result.digest, expected: result.expected }))
     }
   }
+  const sample = packages[0]
+  console.log(`dist.tarball announced by the packument for ${sample.name}@${sample.version}: ${describeUrl(sample.tarball)}`)
+  await probeTarballUrl('dist.tarball without credentials', sample.tarball, { 'user-agent': 'juice-shop-iap-integrity-diagnostic' })
+  await probeTarballUrl('dist.tarball with registry token only', sample.tarball, {
+    authorization: `Bearer ${accessToken}`,
+    'user-agent': 'juice-shop-iap-integrity-diagnostic'
+  })
   if (failures) process.exitCode = 1
 }
 
